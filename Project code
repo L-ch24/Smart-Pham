@@ -1,0 +1,177 @@
+import random
+import threading
+import time
+from datetime import datetime
+from queue import Queue
+import mysql.connector
+import pandas as pd
+import matplotlib.pyplot as plt
+
+
+# ==============================
+# 1. FIFO Queue 생성
+# ==============================
+sensorQ = Queue()
+
+
+# ==============================
+# 2. MySQL 연결 함수
+# ==============================
+def get_db_connection():
+    return mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="1234",
+        database="smart_farm"
+    )
+
+
+# ==============================
+# 3. 데이터 INSERT 함수
+# ==============================
+def insert_sensor_data(sensor_name, input_time, temp, light, humi):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        sql = """
+        INSERT INTO parm_data
+        (sensor_name, input_time, temperature, illuminance, humidity)
+        VALUES (%s, %s, %s, %s, %s)
+        """
+
+        cursor.execute(sql, (sensor_name, input_time, temp, light, humi))
+        conn.commit()
+
+    except Exception as e:
+        print("DB Insert Error:", e)
+
+    finally:
+        cursor.close()
+        conn.close()
+
+
+# ==============================
+# 4. 데이터 조회 함수
+# ==============================
+def get_sensor_data():
+    try:
+        conn = get_db_connection()
+
+        query = """
+        SELECT sensor_name, input_time, temperature
+        FROM parm_data
+        ORDER BY input_time
+        """
+
+        df = pd.read_sql(query, conn)
+        conn.close()
+        return df
+
+    except Exception as e:
+        print("DB Read Error:", e)
+        return pd.DataFrame()
+
+
+# ==============================
+# 5. 센서 클래스
+# ==============================
+class ParmSensor:
+    def __init__(self, name):
+        self.name = name
+        self.temperature = 0
+        self.illuminance = 0
+        self.humidity = 0
+
+    def SetData(self):
+        self.temperature = random.randint(20, 30)
+        self.illuminance = random.randint(5000, 10000)
+        self.humidity = random.randint(40, 70)
+
+    def GetData(self):
+        return self.temperature, self.illuminance, self.humidity
+
+
+# ==============================
+# 6. 센서 데이터 생산 쓰레드
+# ==============================
+def sensor_worker(sensor):
+    while True:
+        sensor.SetData()
+        temp, light, humi = sensor.GetData()
+        now = datetime.now()
+
+        print(f"{now.strftime('%Y-%m-%d %H:%M:%S')} {sensor.name} — temp {temp}, light {light}, humi {humi}")
+
+        # DB 직접 입력 대신 Queue 저장
+        sensorQ.put((sensor.name, now, temp, light, humi))
+
+        time.sleep(10)
+
+
+# ==============================
+# 7. Queue 소비 쓰레드 (1초마다 확인)
+# ==============================
+def db_worker():
+    while True:
+        if not sensorQ.empty():
+            data = sensorQ.get()   # FIFO
+            sensor_name, now, temp, light, humi = data
+
+            print(f"DB 저장: {sensor_name} / {now}")
+
+            insert_sensor_data(sensor_name, now, temp, light, humi)
+
+        time.sleep(1)
+
+
+# ==============================
+# 8. 그래프 출력 함수
+# ==============================
+def draw_temperature_graph():
+    df = get_sensor_data()
+
+    if df.empty:
+        print("데이터 없음")
+        return
+
+    # 시간 단위 추출
+    df["hour"] = pd.to_datetime(df["input_time"]).dt.strftime("%Y-%m-%d %H:00")
+
+    # 센서별 시간 평균 온도 계산
+    avg_temp = df.groupby(["hour", "sensor_name"])["temperature"].mean().unstack()
+
+    # 그래프 출력
+    avg_temp.plot()
+    plt.xlabel("Time")
+    plt.ylabel("Average Temperature")
+    plt.title("Average Temperature by Sensor Over Time")
+    plt.xticks(rotation=45)
+    plt.tight_layout()
+    plt.show()
+
+
+# ==============================
+# 9. 메인 실행
+# ==============================
+if __name__ == "__main__":
+
+    # 센서 생성
+    sensors = [ParmSensor(f"Parm-{i}") for i in range(1, 6)]
+
+    # 센서 쓰레드 시작
+    for sensor in sensors:
+        t = threading.Thread(target=sensor_worker, args=(sensor,))
+        t.daemon = True
+        t.start()
+
+    # DB 저장 쓰레드 시작
+    db_thread = threading.Thread(target=db_worker)
+    db_thread.daemon = True
+    db_thread.start()
+
+    # 일정 시간 실행 후 그래프 출력 예시
+    while True:
+        cmd = input("그래프를 보려면 'g' 입력: ")
+        if cmd == 'g':
+            draw_temperature_graph()
